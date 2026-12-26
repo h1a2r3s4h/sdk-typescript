@@ -1,3 +1,4 @@
+import { constants } from "node:fs";
 import { open, stat } from "node:fs/promises";
 import { relative, resolve, sep } from "node:path";
 import type { UploadCoverageReportsBody } from "./operations.js";
@@ -77,7 +78,12 @@ export async function readCoverageFiles(
   // Report bytes alone can exceed the body limit; check sizes before reading.
   let bytes = 0;
   for (const file of files) {
-    bytes += (await stat(file.path)).size;
+    const info = await stat(file.path);
+    if (!info.isFile())
+      throw new TypeError(
+        `coverage report ${file.name} must be a regular file`,
+      );
+    bytes += info.size;
     if (bytes > MAX_BODY_BYTES) tooLarge();
   }
   // Include names, separators and the envelope before reading content. JSON
@@ -107,8 +113,17 @@ export async function readCoverageFiles(
       if (bodyBytes > MAX_BODY_BYTES) tooLarge();
       chunks.push(text);
     };
-    const handle = await open(file.path, "r");
+    // Avoid blocking on a FIFO if the path was replaced after preflight.
+    // O_NONBLOCK is a no-op for regular files; Windows may not define it.
+    const handle = await open(
+      file.path,
+      constants.O_RDONLY | (constants.O_NONBLOCK ?? 0),
+    );
     try {
+      if (!(await handle.stat()).isFile())
+        throw new TypeError(
+          `coverage report ${file.name} must be a regular file`,
+        );
       const buffer = new Uint8Array(READ_BYTES);
       for (;;) {
         const { bytesRead } = await handle.read(buffer);

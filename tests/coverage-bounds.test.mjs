@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { once } from "node:events";
 import fs, {
+  mkdir,
   mkdtemp,
   open,
   rename,
@@ -197,4 +199,78 @@ test("the exact encoded body limit is accepted and one more byte is refused", as
     (error) => error instanceof TypeError && /30 MiB/.test(error.message),
   );
   assert.equal(bodies.length, 1);
+});
+
+test("directories are refused before uploading coverage", async (t) => {
+  const { root, bodies, client } = await fixture(t);
+  await mkdir(join(root, "reports"));
+  await assert.rejects(
+    client.uploadCoverageFiles(parameters, {
+      tested_sha: sha,
+      root,
+      files: ["reports"],
+    }),
+    { name: "TypeError", message: /regular file/ },
+  );
+  assert.equal(bodies.length, 0);
+});
+
+test("a named pipe is refused instead of hanging the coverage reader", {
+  skip: process.platform === "win32",
+}, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "proofline-coverage-fifo-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const pipe = join(root, "report.info");
+  const created = spawnSync("mkfifo", [pipe]);
+  assert.equal(created.status, 0, created.stderr?.toString());
+  // A child timeout ensures this regression test cannot hang the test suite.
+  const script = `
+    import { readCoverageFiles } from ${JSON.stringify(new URL("../dist/coverage.js", import.meta.url).href)};
+    import assert from "node:assert/strict";
+    await assert.rejects(readCoverageFiles({ tested_sha: "a".repeat(40), root: process.argv[1], files: ["report.info"] }), { name: "TypeError", message: /regular file/ });
+  `;
+  const result = spawnSync(
+    process.execPath,
+    ["--input-type=module", "-e", script, root],
+    { timeout: 3000, encoding: "utf8" },
+  );
+  assert.equal(result.status, 0, result.error?.message ?? result.stderr);
+});
+
+test("a report replaced with a named pipe after preflight cannot block opening", {
+  skip: process.platform === "win32",
+}, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "proofline-coverage-race-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await writeFile(join(root, "report.info"), "SF:source.ts\n");
+  const script = `
+    import fs, { unlink } from "node:fs/promises";
+    import { join } from "node:path";
+    import { spawnSync } from "node:child_process";
+    import { syncBuiltinESMExports } from "node:module";
+    import assert from "node:assert/strict";
+    import { readCoverageFiles } from ${JSON.stringify(new URL("../dist/coverage.js", import.meta.url).href)};
+    const root = process.argv[1];
+    const report = join(root, "report.info");
+    const stat = fs.stat;
+    let replaced = false;
+    fs.stat = async (...args) => {
+      const result = await stat(...args);
+      if (args[0] === report && !replaced) {
+        replaced = true;
+        await unlink(report);
+        assert.equal(spawnSync("mkfifo", [report]).status, 0);
+      }
+      return result;
+    };
+    syncBuiltinESMExports();
+    await assert.rejects(readCoverageFiles({ tested_sha: "a".repeat(40), root, files: ["report.info"] }), { name: "TypeError", message: /regular file/ });
+    assert.equal(replaced, true);
+  `;
+  const result = spawnSync(
+    process.execPath,
+    ["--input-type=module", "-e", script, root],
+    { timeout: 3000, encoding: "utf8" },
+  );
+  assert.equal(result.status, 0, result.error?.message ?? result.stderr);
 });
